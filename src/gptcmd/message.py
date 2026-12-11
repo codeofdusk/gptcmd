@@ -10,6 +10,7 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 import base64
 import binascii
 import dataclasses
+import json
 import mimetypes
 import re
 import sys
@@ -318,6 +319,61 @@ class MessageRole(StrEnum):
 
 
 @dataclasses.dataclass
+class ToolCall:
+    """A model's call of a tool, and what came of it."""
+
+    #: The LLM provider's identifier for this call
+    id: str
+    #: The name of the tool
+    name: str
+    #: The arguments that the model supplied
+    arguments: Dict[str, Any] = dataclasses.field(default_factory=dict)
+    #: Whether the LLM provider, rather than Gptcmd, ran the tool
+    hosted: bool = False
+    #: What the tool returned, as text for the model, or None if the tool
+    #: hasn't finished
+    result: Optional[str] = None
+    #: Whether the result describes a failure
+    is_error: bool = False
+
+    @classmethod
+    def from_json(
+        cls, id: str, name: str, arguments: Optional[str], hosted: bool = False
+    ):
+        """
+        Instantiate a ToolCall from its arguments as a model writes them:
+        the text of a JSON object. If the text is anything else, the call
+        fails without being run.
+        """
+        try:
+            d = json.loads(arguments or "{}")
+            if not isinstance(d, dict):
+                raise ValueError("expected an object")
+        except ValueError as e:
+            return cls(
+                id,
+                name,
+                hosted=hosted,
+                result=f"Invalid arguments: {e}\n{arguments}",
+                is_error=True,
+            )
+        return cls(id, name, d, hosted)
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]):
+        """
+        Instantiate a ToolCall from a dict in the format returned by
+        ToolCall.to_dict()
+        """
+        valid_keys = [f.name for f in dataclasses.fields(cls)]
+        return cls(**{k: v for k, v in d.items() if k in valid_keys})
+
+    def to_dict(self) -> Dict[str, Any]:
+        "Exports this call as a serializable dict"
+        return dataclasses.asdict(self)
+
+
+@dataclasses.dataclass
 class Message:
     """A message sent to or received from an LLM."""
 
@@ -337,6 +393,11 @@ class Message:
     )
     #: Arbitrary metadata for this message
     metadata: Dict[str, Any] = dataclasses.field(default_factory=dict)
+    #: The model's calls of tools in this message
+    tool_calls: List[ToolCall] = dataclasses.field(default_factory=list)
+    #: The messages in which the model called tools on its way to writing
+    #: this one, oldest first
+    steps: List["Message"] = dataclasses.field(default_factory=list)
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]):
@@ -351,6 +412,10 @@ class Message:
                 kwargs[k] = [MessageAttachment.from_dict(i) for i in v]
             elif k == "role":
                 kwargs[k] = MessageRole(v)
+            elif k == "tool_calls":
+                kwargs[k] = [ToolCall.from_dict(i) for i in v]
+            elif k == "steps":
+                kwargs[k] = [cls.from_dict(i) for i in v]
             elif k == "_sticky":  # v1 sticky field
                 kwargs["sticky"] = v
             elif k in valid_keys:
@@ -361,6 +426,8 @@ class Message:
         "Exports this message as a serializable dict"
         res = {f.name: getattr(self, f.name) for f in dataclasses.fields(self)}
         res["attachments"] = [a.to_dict() for a in self.attachments]
+        res["tool_calls"] = [c.to_dict() for c in self.tool_calls]
+        res["steps"] = [m.to_dict() for m in self.steps]
         return res
 
     @property

@@ -7,21 +7,25 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 
 import inspect
+import json
 import mimetypes
 import re
+import socket
 
 from collections import namedtuple
 from decimal import Decimal
-from typing import Any, Dict, Iterable, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from . import (
+    CompletionContext,
     CompletionError,
+    CompletionResponse,
     InvalidAPIParameterError,
     LLMProviderFeature,
     LLMProvider,
     LLMResponse,
 )
-from ..message import Audio, Image, Message, MessageRole
+from ..message import Audio, Image, Message, MessageRole, ToolCall
 
 import openai
 
@@ -317,6 +321,7 @@ class OpenAI(LLMProvider):
     SUPPORTED_FEATURES = (
         LLMProviderFeature.MESSAGE_NAME_FIELD
         | LLMProviderFeature.RESPONSE_STREAMING
+        | LLMProviderFeature.TOOL_CALLING
     )
 
     _reasoning_model_expr = re.compile(r"^o\d.*$")
@@ -368,6 +373,54 @@ class OpenAI(LLMProvider):
             ]
         else:
             res["content"] = msg.content
+        extra_content = msg.metadata.get("openai_extra_content", {})
+        if extra_content:
+            extra_content = extra_content.get(str(self._client.base_url), {})
+        for call in msg.tool_calls:
+            tool_call = {
+                "id": call.id,
+                "type": "function",
+                "function": {
+                    "name": call.name,
+                    "arguments": json.dumps(call.arguments),
+                },
+            }
+            if call.id in extra_content:
+                tool_call["extra_content"] = extra_content[call.id]
+            res.setdefault("tool_calls", []).append(tool_call)
+        return res
+
+    def _add_tool_call(
+        self,
+        msg: Message,
+        id: str,
+        name: str,
+        arguments: str,
+        extra_content: Any,
+    ) -> None:
+        msg.tool_calls.append(ToolCall.from_json(id, name, arguments))
+        if extra_content:
+            # Some OpenAI-compatible APIs send additional data with tool calls
+            kept = msg.metadata.setdefault("openai_extra_content", {})
+            kept.setdefault(str(self._client.base_url), {})[id] = extra_content
+
+    def _messages_to_openai(
+        self, messages: Sequence[Message]
+    ) -> List[Dict[str, Any]]:
+        res = []
+        for msg in messages:
+            # Each message in which the model called tools is followed by
+            # the results of those calls
+            for step in (*msg.steps, msg):
+                res.append(self._message_to_openai(step))
+                res.extend(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "content": call.result,
+                    }
+                    for call in step.tool_calls
+                )
         return res
 
     @staticmethod
@@ -402,13 +455,36 @@ class OpenAI(LLMProvider):
             + Decimal(sampled_tokens) * info.sampled_scale * sampled_factor
         ) * Decimal("100")
 
-    def complete(self, messages: Sequence[Message]) -> LLMResponse:
+    def complete(
+        self,
+        messages: Sequence[Message],
+        *,
+        context: Optional[CompletionContext] = None,
+    ) -> LLMResponse:
+        return CompletionResponse(
+            self._generate, messages, self.active_tools, context
+        )
+
+    def _generate(self, messages: Sequence[Message]) -> LLMResponse:
         kwargs = {
             "model": self.model,
-            "messages": [self._message_to_openai(m) for m in messages],
+            "messages": self._messages_to_openai(messages),
             "stream": self.stream,
             **self.validate_api_params(self.api_params),
         }
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.input_schema,
+                },
+            }
+            for tool in self.active_tools.values()
+        ]
+        if tools:
+            kwargs["tools"] = tools
         if self.stream:
             # Enable usage statistics
             kwargs["stream_options"] = {"include_usage": True}
@@ -441,11 +517,27 @@ class OpenAI(LLMProvider):
             cached_prompt_tokens = prompt_tokens_details.cached_tokens
         sampled_tokens = resp.usage.completion_tokens
 
-        return LLMResponse(
-            message=Message(
-                content=choice.message.content,
-                role=MessageRole(choice.message.role),
-            ),
+        message = Message(
+            content=choice.message.content or "",
+            role=MessageRole(choice.message.role),
+        )
+        res_cls = LLMResponse
+        if choice.finish_reason == "length" and choice.message.tool_calls:
+            # The response is still billed, so it's returned with its usage
+            # and fails when it's read
+            res_cls = _CutOffOpenAIResponse
+        else:
+            for call in choice.message.tool_calls or ():
+                self._add_tool_call(
+                    message,
+                    call.id,
+                    call.function.name,
+                    call.function.arguments,
+                    getattr(call, "extra_content", None),
+                )
+
+        return res_cls(
+            message=message,
             prompt_tokens=prompt_tokens,
             sampled_tokens=sampled_tokens,
             cost_in_cents=self.__class__._estimate_cost_in_cents(
@@ -458,7 +550,15 @@ class OpenAI(LLMProvider):
 
     def validate_api_params(self, params):
         SPECIAL_OPTS = frozenset(
-            ("model", "messages", "stream", "n", "stream_options")
+            (
+                "model",
+                "messages",
+                "stream",
+                "n",
+                "stream_options",
+                "tools",
+                "tool_choice",
+            )
         )
         valid_opts = (
             frozenset(
@@ -562,6 +662,9 @@ class StreamedOpenAIResponse(LLMResponse):
     def __init__(self, backing_stream: openai.Stream, provider: OpenAI):
         self._stream = backing_stream
         self._provider = provider
+        # The ID, name, arguments, and extra content of each tool call
+        # received so far
+        self._tool_calls: List[List[Any]] = []
 
         m = Message(content="", role="")
         super().__init__(m)
@@ -572,6 +675,12 @@ class StreamedOpenAIResponse(LLMResponse):
     def __next__(self):
         try:
             chunk = next(self._stream)
+        except StopIteration:
+            while self._tool_calls:
+                self._provider._add_tool_call(
+                    self.message, *self._tool_calls.pop(0)
+                )
+            raise
         except openai.OpenAIError as e:
             raise CompletionError(str(e)) from e
         if chunk is None:
@@ -603,8 +712,45 @@ class StreamedOpenAIResponse(LLMResponse):
             return ""
         if delta.role and delta.role != self.message.role:
             self.message.role += delta.role
+        for call in delta.tool_calls or ():
+            if call.function and call.function.name:
+                # The first chunk of each tool call names its function.
+                self._tool_calls.append(
+                    [
+                        call.id,
+                        call.function.name,
+                        "",
+                        getattr(call, "extra_content", None),
+                    ]
+                )
+            if call.function and call.function.arguments:
+                self._tool_calls[-1][2] += call.function.arguments
+        if chunk.choices[0].finish_reason == "length" and self._tool_calls:
+            self._tool_calls.clear()
+            # The response is still billed, so its usage is read first
+            for _ in self:
+                pass
+            raise CompletionError("Response was cut off during a tool call")
         if delta.content:
             self.message.content += delta.content
             return delta.content
         else:
             return ""
+
+    def close(self) -> None:
+        try:
+            response = self._stream.response
+            if not response.is_closed:
+                stream = response.extensions["network_stream"]
+                stream.get_extra_info("socket").shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        self._stream.close()
+
+
+class _CutOffOpenAIResponse(LLMResponse):
+    "A response, not streamed, that was cut off during a tool call"
+
+    def __iter__(self):
+        yield self.message.content
+        raise CompletionError("Response was cut off during a tool call")

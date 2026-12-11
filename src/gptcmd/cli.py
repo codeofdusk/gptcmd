@@ -11,11 +11,14 @@ import argparse
 import atexit
 import cmd
 import concurrent.futures
+import copy
 import dataclasses
 import datetime
 import difflib
+import inspect
 import json
 import os
+import queue
 import re
 import shlex
 import signal
@@ -29,7 +32,9 @@ import warnings
 import weakref
 from ast import literal_eval
 from packaging.version import parse as parse_version
+from pprint import pformat
 from textwrap import shorten
+from types import SimpleNamespace
 from typing import (
     Any,
     Callable,
@@ -45,7 +50,13 @@ from concurrent.futures.thread import _worker
 
 from . import __version__
 from .config import ConfigError, ConfigManager
-from .llm import CompletionError, InvalidAPIParameterError, LLMProviderFeature
+from .llm import (
+    CompletionContext,
+    CompletionError,
+    InvalidAPIParameterError,
+    LLMProviderFeature,
+    _end_tool_calls,
+)
 from .macros import MacroError, MacroRunner
 from .message import (
     Audio,
@@ -56,6 +67,7 @@ from .message import (
     MessageThread,
     PopStickyMessageError,
 )
+from .tools import ToolConfirmation, ToolError, ToolMode
 
 
 def input_with_handling(_input: Callable) -> Callable:
@@ -133,6 +145,124 @@ class DaemonThreadPoolExecutor(concurrent.futures.ThreadPoolExecutor):
                 super()._adjust_thread_count()
 
 
+class _CompletionPump:
+    """
+    Runs a completion in a background thread. The main thread, which
+    prints the response and asks the user about tools, only ever waits
+    briefly, so Ctrl+c can interrupt immediately.
+    """
+
+    def __init__(
+        self,
+        executor: concurrent.futures.Executor,
+        confirm: Callable[[ToolConfirmation], bool],
+        tools: bool,
+    ):
+        """
+        args:
+            executor: Where to run the completion
+            confirm: Asks the user to approve a tool call. Called on the
+                main thread.
+            tools: Whether the provider supports tools. If it doesn't, the
+                main thread reads the response, which might not implement
+                close for Ctrl+c to stop it from another thread.
+        """
+        self._executor = executor
+        self._confirm = confirm
+        self._tools = tools
+        # Chunks of the response to print, and tool confirmations, each
+        # with a future for the user's answer
+        self._events = queue.Queue()
+        self._cancelled = False
+        self.future: Optional[concurrent.futures.Future] = None
+        self.response = None
+        # Whether text has been printed since the last confirmation
+        self.printed = False
+        # Whether the user is being asked to approve a tool call
+        self.in_confirm = False
+
+    def _work(self, complete: Callable, *args, **kwargs) -> None:
+        self.response = complete(*args, **kwargs)
+        if self._cancelled:
+            self.response.close()
+        if not self._tools:
+            return
+        chunks = iter(self.response)
+        for chunk in chunks:
+            if self._cancelled:
+                # Stop reading: not every provider's response can be closed
+                getattr(chunks, "close", self.response.close)()
+                return
+            self._events.put(chunk)
+
+    def confirm(self, confirmation: ToolConfirmation) -> bool:
+        """
+        Have the main thread ask the user to approve a tool call, and wait
+        for the answer, which is no if the completion is cancelled first.
+        For use as a CompletionContext's confirm_callback.
+        """
+        answer = concurrent.futures.Future()
+        self._events.put((confirmation, answer))
+        while not self._cancelled:
+            try:
+                return answer.result(timeout=0.1)
+            except concurrent.futures.TimeoutError:
+                continue
+        return False
+
+    def run(self, complete: Callable, *args, **kwargs) -> None:
+        """
+        Call the provided function, which returns an LLMResponse, in the
+        background. Print the response as it arrives, asking the user about
+        tools as needed. Raises any exception that ended the completion.
+        """
+        self.future = self._executor.submit(
+            self._work, complete, *args, **kwargs
+        )
+        # Stop waiting as soon as the completion ends
+        self.future.add_done_callback(lambda _: self._events.put(""))
+        while not (self.future.done() and self._events.empty()):
+            try:
+                event = self._events.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if not isinstance(event, tuple):
+                print(event, end="")
+                self.printed = self.printed or bool(event)
+                continue
+            if self.printed:
+                # Finish the line that the confirmation interrupts
+                print()
+                self.printed = False
+            self.in_confirm = True
+            event[1].set_result(self._confirm(event[0]))
+            self.in_confirm = False
+        self.future.result()
+        if not self._tools:
+            for chunk in self.response:
+                print(chunk, end="")
+                self.printed = self.printed or bool(chunk)
+
+    def cancel(self, timeout: float = 1.0) -> bool:
+        """
+        Stop the completion, waiting up to timeout seconds for the
+        background thread to finish. Returns whether it did.
+        """
+        self._cancelled = True
+        if self.response is not None:
+            self.response.close()
+        if self.future is None:
+            # Ctrl+c arrived as the completion was starting, so it can't be
+            # waited for
+            return False
+        try:
+            done, _ = concurrent.futures.wait([self.future], timeout=timeout)
+        except KeyboardInterrupt:
+            # Pressing Ctrl+c again ends the wait
+            return False
+        return bool(done)
+
+
 class Gptcmd(cmd.Cmd):
     "Represents the Gptcmd command line application"
 
@@ -159,6 +289,7 @@ class Gptcmd(cmd.Cmd):
         self._session_cost_incomplete = False
         self._future_executor = DaemonThreadPoolExecutor(max_workers=1)
         self._macro_runner = MacroRunner(self)
+        self._input = input
         self._check_for_updates()
         super().__init__(*args, **kwargs)
 
@@ -248,13 +379,22 @@ class Gptcmd(cmd.Cmd):
         return py_start, py_end
 
     @staticmethod
-    def _confirm(prompt: str) -> bool:
+    def _confirm(prompt: str, _input: Optional[Callable] = None) -> bool:
         POSITIVE_STRINGS = ("y", "yes")
         NEGATIVE_STRINGS = ("n", "no")
         yn = None
         while yn not in (*POSITIVE_STRINGS, *NEGATIVE_STRINGS):
-            yn = input(f"{prompt} (y/n)")
+            yn = (_input or input)(f"{prompt} (y/n)")
         return yn in POSITIVE_STRINGS
+
+    def _confirm_tool(self, confirmation: ToolConfirmation) -> bool:
+        "Ask the user whether a tool that the model called may run."
+        # pprint lays a namespace out as a call, wrapping a long one
+        call = type(f"Run {confirmation.tool.name}", (SimpleNamespace,), {})
+        return self.__class__._confirm(
+            f"{pformat(call(**confirmation.arguments), sort_dicts=False)}?",
+            self._input,
+        )
 
     @staticmethod
     def _complete_from_key(d: Dict, text: str) -> List[str]:
@@ -267,22 +407,6 @@ class Gptcmd(cmd.Cmd):
         lexer.escape = ""
         lexer.whitespace_split = True
         return list(lexer)
-
-    @staticmethod
-    def _await_future_interruptible(
-        future: concurrent.futures.Future, interval: float = 0.25
-    ):
-        """
-        Block until the future finishes, waking up
-        at the supplied interval so the main thread can raise
-        interrupts immediately.
-        Returns future.result().
-        """
-        while True:
-            try:
-                return future.result(timeout=interval)
-            except concurrent.futures.TimeoutError:
-                continue
 
     def _reset_future_executor(self) -> None:
         self._future_executor.shutdown(wait=False)
@@ -664,36 +788,64 @@ class Gptcmd(cmd.Cmd):
         This command takes no arguments.
         """
         print("...")
-        # Run the potentially long-running provider call in a background
-        # thread so Ctrl+c can interrupt immediately.
-        future = self._future_executor.submit(
-            self._account.provider.complete, self._current_thread
+        # Run the potentially long-running provider call, and any tools
+        # that the model uses, in a background thread so Ctrl+c can
+        # interrupt immediately.
+        provider = self._account.provider
+        tools = any(
+            p.name == "context" or p.kind is p.VAR_KEYWORD
+            for p in inspect.signature(provider.complete).parameters.values()
         )
+        pump = _CompletionPump(
+            self._future_executor, self._confirm_tool, tools
+        )
+        kwargs = {}
+        if tools:
+            kwargs["context"] = CompletionContext(
+                confirm_callback=pump.confirm,
+                max_tool_iterations=self.config.conf["max_tool_iterations"],
+            )
 
         try:
-            res = self.__class__._await_future_interruptible(future)
-        except KeyboardInterrupt:
-            future.cancel()
-            print("\nCancelled")
-            # This API request may have incurred cost
-            self._session_cost_incomplete = True
-            self._reset_future_executor()
-            return
-        except (CompletionError, NotImplementedError, ValueError) as e:
-            print(str(e))
-            return
-
-        try:
-            for chunk in res:
-                print(chunk, end="")
+            pump.run(provider.complete, self._current_thread, **kwargs)
             print("\n", end="")
         except KeyboardInterrupt:
-            print("\nDisconnected from stream")
-        except CompletionError as e:
+            started = pump.response is not None
+            if started:
+                print("\nDisconnected from stream")
+            else:
+                print("\nCancelled")
+            if not pump.in_confirm:
+                # This API request may have incurred cost
+                self._session_cost_incomplete = True
+            if not pump.cancel(timeout=1.0 if started else 0):
+                self._reset_future_executor()
+            if not started:
+                return
+        except (CompletionError, NotImplementedError, ValueError) as e:
             print(str(e))
-        finally:
-            if res.message.role and res.message.content:
-                self._current_thread.append(res.message)
+            if not pump.future.done():
+                self._session_cost_incomplete = True
+                if not pump.cancel():
+                    self._reset_future_executor()
+        except BaseException:
+            self._keep_response(pump)
+            raise
+        self._keep_response(pump)
+
+    def _keep_response(self, pump: _CompletionPump) -> None:
+        "Keep what the model wrote, if anything, and report what it cost."
+        res = pump.response
+        if res is not None and res.message.role:
+            message = res.message
+            if not (pump.future and pump.future.done()):
+                # The background thread may still be changing the message,
+                # so keep a copy of it as it stands
+                message = copy.deepcopy(message)
+                _end_tool_calls(message)
+            if message.content or message.tool_calls or message.steps:
+                self._current_thread.append(message)
+        if res is not None:
             cost_info = ""
             if res.cost_in_cents is not None:
                 self._session_cost_in_cents += res.cost_in_cents
@@ -1038,7 +1190,7 @@ class Gptcmd(cmd.Cmd):
             key = t[0]
             try:
                 val = literal_eval(" ".join(t[1:]))
-            except (SyntaxError, ValueError):
+            except (SyntaxError, TypeError, ValueError):
                 print("Invalid syntax")
                 return
             try:
@@ -1101,6 +1253,46 @@ class Gptcmd(cmd.Cmd):
                 print("Off")
         except NotImplementedError as e:
             print(str(e))
+
+    def do_tool(self, arg):
+        """
+        Set when the model may use a tool: always, never, or only when you
+        approve each use (ask). For a tool hosted by the provider, a Python
+        dictionary of options may follow. Pass no arguments to list the
+        available tools.
+        example: "tool web_search always {'max_uses': 3}"
+        """
+        provider = self._account.provider
+        if not arg:
+            if not provider.tools:
+                print("No tools available")
+            for tool in provider.tools.values():
+                options = f" {tool.options!r}" if tool.options else ""
+                print(f"{tool.name}: {tool.mode}{options}")
+            return
+        t = arg.split(maxsplit=2)
+        if len(t) < 2:
+            print("Usage: tool <name> <always|ask|never> [options]")
+            return
+        try:
+            options = literal_eval(t[2]) if len(t) > 2 else None
+        except (SyntaxError, TypeError, ValueError):
+            print("Invalid syntax")
+            return
+        try:
+            tool = provider.configure_tool(t[0], t[1], options)
+            print(f"{tool.name} set to {tool.mode}")
+        except ToolError as e:
+            print(str(e))
+
+    def complete_tool(self, text, line, begidx, endidx):
+        words = len(line[:begidx].split())
+        if words == 1:  # In the first argument
+            return self.__class__._complete_from_key(
+                self._account.provider.tools, text
+            )
+        elif words == 2:
+            return [m for m in ToolMode if m.startswith(text)]
 
     def do_name(self, arg):
         """

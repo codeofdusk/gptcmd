@@ -49,6 +49,8 @@ Field | Type | Description
 `name` | `Optional[str]` | The user-provided name for this message.
 `attachments` | `List[gptcmd.message.MessageAttachment]` | A list of rich attachments, such as images, associated with this message.
 `metadata` | `Dict[str, Any]` | A dictionary of arbitrary metadata associated with this message, which can be used to get or set data particular to a specific provider (such as reasoning text, a digital signature, user requests for special handling, etc.). Since `metadata` is a field on `Message`, it can be accessed by any provider: it may be wise to, say, prefix metadata keys with the `LLMProvider`'s entry point name and an underscore for namespacing. Metadata values must be JSON serializable.
+`tool_calls` | `List[gptcmd.message.ToolCall]` | The [tool calls](#tools) that the LLM made in this message.
+`steps` | `List[gptcmd.message.Message]` | The messages, oldest first, in which the LLM called tools on its way to writing this one.
 
 #### `gptcmd.llm.LLMResponse`
 
@@ -405,3 +407,57 @@ If your `LLMProvider` implementation can stream parts of a response as they are 
 If your class implements support for multiple `LLMProviderFeature`s, separate them with a pipe (`|`) character.
 
 The `stream` property on the `LLMProvider` instance will be set to `True` when a response should be streamed. If your `LLMProvider` only supports streaming under certain conditions (such as when certain models are used but not others), override the `stream` property getter to return `False` and the setter to raise `NotImplementedError` with an appropriate message in unsupported scenarios (you can use the already defined `LLMProvider._stream` attribute as a backing field). To enable streaming by default, set the property in your provider's constructor. Then, subclass `LLMResponse` to handle streams. In your `LLMResponse` implementation, you'll want to create a backing `Message` (that you update as the response streams in, so that user disconnections and runtime errors are handled gracefully), and implement an iterator to update this message and yield the text of the next chunk of the stream as a string. In `complete`, return your custom `LLMResponse` when `self.stream == True`.
+
+#### Tools
+
+If your `LLMProvider` implementation lets the LLM use [tools](../tools/README.md), you'll need to advertise this support. Add a class variable called `SUPPORTED_FEATURES` containing the appropriate member of the `gptcmd.llm.LLMProviderFeature` [flag enumeration](https://docs.python.org/3/library/enum.html#enum.Flag). Import `LLMProviderFeature` from `gptcmd.llm` in your provider's module, then add this inside the class:
+
+``` python
+    SUPPORTED_FEATURES = LLMProviderFeature.TOOL_CALLING
+```
+
+If your class implements support for multiple `LLMProviderFeature`s, separate them with a pipe (`|`) character.
+
+When an LLM uses tools, it is called several times to write one response: each time it calls tools, Gptcmd runs them and calls the LLM again with their results. `gptcmd.llm.CompletionResponse` is an `LLMResponse` that does this for you. To use it, move the code that calls your LLM API from `complete` into a method that makes a single request, then change `complete` to accept a `context` keyword argument and return a `CompletionResponse`. Pass the context on as you received it, since later versions of Gptcmd may add to it. Import `CompletionResponse` from `gptcmd.llm`, then add this inside the class:
+
+``` python
+    def complete(
+        self, messages: Sequence[Message], *, context=None
+    ) -> LLMResponse:
+        return CompletionResponse(
+            self._generate, messages, self.active_tools, context
+        )
+```
+
+The method that makes a single request (`_generate`, in this example) accepts a sequence of `Message` objects and returns an `LLMResponse`, just as `complete` did before, and can return a streamed response when `self.stream == True`. To support tool calling, it also needs to:
+
+* Tell the LLM about the tools that the user allows it to use. These are the values of the dictionary in the `active_tools` property on the `LLMProvider` instance. Each has a `name`, a `description`, and an `input_schema`: a [JSON Schema](https://json-schema.org/) describing its arguments.
+* Add a `gptcmd.message.ToolCall` to the `tool_calls` list of the response's `Message` for each tool call that the LLM makes. `ToolCall.from_json(id, name, arguments)` creates one from the LLM API's identifier for the call, the name of the tool, and the JSON text of its arguments. A streamed response should add its tool calls once they're complete.
+* Send the LLM its earlier tool calls with their results. For each `Message` to send, first send the messages in its `steps` field, then the message itself. Each `ToolCall` in a message's `tool_calls` has an `id`, a `name`, `arguments` (a dictionary), a `result` (the text that the tool returned), and `is_error`, which is `True` if the tool failed. While the LLM is using tools, the messages in which it has called them so far are passed after the ones provided to `complete`.
+
+Gptcmd reads the responses of a provider that supports tools in a background thread. If your provider streams responses, override `close` in your `LLMResponse` subclass to stop generating the response, typically by closing the connection to the LLM API: Gptcmd calls this method, possibly from another thread, when the user presses <kbd>Control</kbd>+<kbd>c</kbd>.
+
+For instance, a version of `EchoProvider` that calls a tool whenever the user asks it to, and then echoes the result, might look like this:
+
+``` python
+    def _generate(self, messages: Sequence[Message]) -> LLMResponse:
+        last = messages[-1]
+        res = Message(content=last.content, role=MessageRole.ASSISTANT)
+        if last.tool_calls:
+            # Our tool calls have run, so echo their results
+            res.content = "\n".join(call.result for call in last.tool_calls)
+        elif last.content.startswith("call "):
+            # Call a tool, as in: call roll_dice {"count": 2}
+            _, name, arguments = last.content.split(maxsplit=2)
+            res.content = ""
+            res.tool_calls.append(ToolCall.from_json("call_1", name, arguments))
+        return LLMResponse(res)
+```
+
+If your LLM API hosts tools, such as web search, list them in a class variable called `PROVIDER_TOOLS`. Import `ProviderTool` from `gptcmd.tools`, then add this inside the class:
+
+``` python
+    PROVIDER_TOOLS = (ProviderTool("web_search", {"type": "web_search"}),)
+```
+
+The first argument is the name of the tool, and the second is its data: the definition of the tool that your LLM API expects. An active `ProviderTool` has no `input_schema`; send its `data`, which includes any options that the user has set, instead. When the LLM calls one of these tools, create the `ToolCall` with `hosted=True`, so that Gptcmd doesn't run the call itself, and set its `result` once the LLM API provides it (or to an empty string if it never does): a call that still has no `result` when the response ends is recorded as having failed.

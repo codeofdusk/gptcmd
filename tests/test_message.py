@@ -5,6 +5,7 @@ from gptcmd.message import (
     MessageRole,
     MessageThread,
     PopStickyMessageError,
+    ToolCall,
     UnknownAttachment,
 )
 
@@ -265,6 +266,64 @@ class TestMessage(unittest.TestCase):
             message_dict["attachments"][0],
             serialized_message["attachments"][0],
         )
+
+    def test_message_with_tool_calls(self):
+        step = Message(
+            content="Let me check.",
+            role=MessageRole.ASSISTANT,
+            tool_calls=[
+                ToolCall("call_1", "get_weather", {"city": "Tucson"}, False),
+            ],
+        )
+        step.tool_calls[0].result = "Sunny"
+        message = Message(
+            content="It's sunny.", role=MessageRole.ASSISTANT, steps=[step]
+        )
+        message_dict = message.to_dict()
+        self.assertEqual(
+            message_dict["steps"][0]["tool_calls"],
+            [
+                {
+                    "id": "call_1",
+                    "name": "get_weather",
+                    "arguments": {"city": "Tucson"},
+                    "hosted": False,
+                    "result": "Sunny",
+                    "is_error": False,
+                }
+            ],
+        )
+        self.assertEqual(Message.from_dict(message_dict), message)
+
+
+class TestToolCall(unittest.TestCase):
+    def test_from_json(self):
+        call = ToolCall.from_json("call_1", "get_weather", '{"city": "Ajo"}')
+        self.assertEqual(call.id, "call_1")
+        self.assertEqual(call.name, "get_weather")
+        self.assertEqual(call.arguments, {"city": "Ajo"})
+        self.assertFalse(call.hosted)
+        self.assertIsNone(call.result)
+        self.assertFalse(call.is_error)
+
+    def test_from_json_no_arguments(self):
+        for arguments in (None, ""):
+            call = ToolCall.from_json("call_1", "get_time", arguments)
+            self.assertEqual(call.arguments, {})
+            self.assertIsNone(call.result)
+
+    def test_from_json_invalid(self):
+        for arguments in ('{"city": ', "[1, 2]"):
+            call = ToolCall.from_json("call_1", "get_weather", arguments)
+            self.assertEqual(call.arguments, {})
+            self.assertTrue(call.result.startswith("Invalid arguments: "))
+            self.assertTrue(call.is_error)
+
+    def test_from_dict_ignores_unknown_keys(self):
+        call = ToolCall.from_dict(
+            {"id": "call_1", "name": "get_time", "newer_field": True}
+        )
+        self.assertEqual(call, ToolCall("call_1", "get_time"))
 
 
 class TestImage(unittest.TestCase):

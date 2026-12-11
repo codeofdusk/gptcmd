@@ -34,6 +34,7 @@ else:
 from . import __version__
 from .llm import LLMProvider
 from .llm.openai import AzureAI, OpenAI
+from .tools import ToolError
 
 DEFAULT_PROVIDERS: Dict[str, Type[LLMProvider]] = {
     "openai": OpenAI,
@@ -70,7 +71,23 @@ class Account:
 
     @cached_property
     def provider(self) -> LLMProvider:
-        return self._provider_cls.from_config(self._conf)
+        conf = self._conf.copy()
+        tools = conf.pop("tools", {})
+        if not isinstance(tools, dict):
+            raise ConfigError(f"Tools for account {self.name} must be a table")
+        res = self._provider_cls.from_config(conf)
+        for name, settings in tools.items():
+            if not isinstance(settings, dict):
+                settings = {"mode": settings}
+            try:
+                res.configure_tool(
+                    name, settings.get("mode"), settings.get("options")
+                )
+            except ToolError as e:
+                raise ConfigError(
+                    f"Can't configure tool {name} for account {self.name}: {e}"
+                ) from e
+        return res
 
 
 class ConfigManager:

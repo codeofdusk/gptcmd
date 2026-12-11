@@ -534,6 +534,34 @@ The `unsticky` command makes all sticky messages in the specified range no longe
 'You are a Python programmer. Therefore, when responding, you write...' deleted
 ```
 
+### Tools
+Some large language model providers let the model use tools while it writes a response: functions that fetch information or perform actions on the model's behalf. Some tools are installed as Python packages (to write your own, consult the [tool documentation](src/gptcmd/tools/README.md)), and others are run by the provider itself. The `tool` command with no arguments lists the tools available to the active account, along with when the model may use each one:
+
+```
+(gpt-4o) tool
+roll_dice: never
+```
+
+By default, the model may never use a tool. To change this, provide the name of the tool and `always`, `never`, or `ask` to the `tool` command:
+
+```
+(gpt-4o) tool roll_dice ask
+roll_dice set to ask
+```
+
+When a tool is set to `ask`, Gptcmd shows the arguments that the model supplied and asks for your approval before each use:
+
+```
+(gpt-4o) say Roll two dice.
+...
+Run roll_dice(count=2)? (y/n)y
+You rolled a 3 and a 5.
+```
+
+As with any other request, pressing <kbd>Control</kbd>+<kbd>c</kbd> while the model is using tools, or while Gptcmd is asking about one, cancels the request. A tool that is already running isn't interrupted, though: it keeps running in the background.
+
+Gptcmd can't ask before a provider runs one of its own tools, so these tools can only be set to `always` or `never`. Some of them accept options, which are provided as a Python dictionary after `always` or `never` (consult the provider's documentation for the options it supports), as in `tool web_search always {'max_uses': 3}`.
+
 ### Message metadata
 Gptcmd allows arbitrary [key–value metadata](https://en.wikipedia.org/wiki/Name%E2%80%93value_pair) to be stored with each message. This might be useful, for instance, to store personal notes with messages, or as an interface to enable special features in external large language model providers (consult external package documentation for details).
 
