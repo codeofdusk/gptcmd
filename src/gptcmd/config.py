@@ -15,8 +15,10 @@ import shlex
 import shutil
 import sys
 import urllib.request
+import warnings
 from functools import cached_property
 from importlib import resources
+import warnings
 from packaging.version import parse as parse_version
 from typing import Any, Dict, List, Optional, Set, Tuple, Type, Union
 
@@ -279,13 +281,14 @@ class ConfigManager:
     def _iter_provider_entry_points():
         """
         Yield provider entry points registered in the entry point group.
-        Silent on any error; returns an empty tuple if discovery fails.
+        Returns an empty tuple if discovery fails.
         """
         GROUP = "gptcmd.providers"
         try:
             eps = entry_points()
             return eps.select(group=GROUP)
-        except Exception:
+        except Exception as e:
+            warnings.warn(f"Ignoring providers: {e}")
             return ()
 
     @staticmethod
