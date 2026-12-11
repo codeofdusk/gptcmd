@@ -39,6 +39,14 @@ ModelCostInfo = namedtuple(
 )
 
 OPENAI_COSTS: Dict[str, ModelCostInfo] = {
+    "gpt-6.3-astra": ModelCostInfo(
+        Decimal("8") / Decimal("1000000"),
+        Decimal("40") / Decimal("1000000"),
+        Decimal("0.05"),
+        272000,
+        Decimal("2"),
+        Decimal("1.5"),
+    ),
     "gpt-6.2-astra": ModelCostInfo(
         Decimal("8") / Decimal("1000000"),
         Decimal("40") / Decimal("1000000"),
