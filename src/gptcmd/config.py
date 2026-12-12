@@ -18,7 +18,6 @@ import urllib.request
 import warnings
 from functools import cached_property
 from importlib import resources
-import warnings
 from packaging.version import parse as parse_version
 from typing import Any, Dict, List, Optional, Set, Tuple, Type, Union
 
