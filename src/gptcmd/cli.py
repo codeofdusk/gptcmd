@@ -1466,7 +1466,7 @@ class Gptcmd(cmd.Cmd):
             path = args[0]
         try:
             self._save_threads(path, _extra_metadata)
-        except (OSError, UnicodeEncodeError) as e:
+        except (OSError, TypeError, UnicodeEncodeError) as e:
             print(str(e))
             return
         if _print_on_success:
@@ -1487,6 +1487,7 @@ class Gptcmd(cmd.Cmd):
             res["_meta"] = extra_metadata.copy()
         res["_meta"]["version"] = __version__
         res["threads"] = {k: v.to_dict() for k, v in self._threads.items()}
+        data = json.dumps(res, indent=2)
         mode = "w" if overwrite else "x"
         stem, extension = os.path.splitext(path)
         i = 2
@@ -1502,7 +1503,7 @@ class Gptcmd(cmd.Cmd):
             else:
                 break
         with cam:
-            json.dump(res, cam, indent=2)
+            cam.write(data)
         for thread in self._threads.values():
             thread.dirty = False
         self.last_path = path
