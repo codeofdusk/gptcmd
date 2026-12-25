@@ -455,6 +455,31 @@ class OpenAI(LLMProvider):
             + Decimal(sampled_tokens) * info.sampled_scale * sampled_factor
         ) * Decimal("100")
 
+    @classmethod
+    def _read_usage(cls, usage: Any, model: str) -> Dict[str, Any]:
+        "Convert the usage in an API response to fields of an LLMResponse"
+        if not usage:
+            return {}
+        details = getattr(usage, "prompt_tokens_details", None)
+        return {
+            "prompt_tokens": usage.prompt_tokens,
+            "sampled_tokens": usage.completion_tokens,
+            "cost_in_cents": cls._estimate_cost_in_cents(
+                model=model,
+                prompt_tokens=usage.prompt_tokens,
+                cached_prompt_tokens=getattr(details, "cached_tokens", 0) or 0,
+                sampled_tokens=usage.completion_tokens,
+            ),
+        }
+
+    @staticmethod
+    def _read_role(role: Optional[str]) -> MessageRole:
+        "Use the provider's role, or assistant if it's missing or unknown"
+        try:
+            return MessageRole(role)
+        except ValueError:
+            return MessageRole.ASSISTANT
+
     def complete(
         self,
         messages: Sequence[Message],
@@ -495,7 +520,7 @@ class OpenAI(LLMProvider):
             kwargs.setdefault("max_tokens", 4096)
         try:
             resp = self._client.chat.completions.create(**kwargs)
-        except openai.OpenAIError as e:
+        except (openai.OpenAIError, TypeError) as e:
             raise CompletionError(str(e)) from e
         if isinstance(resp, openai.Stream):
             return StreamedOpenAIResponse(resp, self)
@@ -507,19 +532,9 @@ class OpenAI(LLMProvider):
                 " OpenAI response"
             )
         choice = resp.choices[0]
-        prompt_tokens = resp.usage.prompt_tokens
-        prompt_tokens_details = getattr(
-            resp.usage, "prompt_tokens_details", None
-        )
-        if prompt_tokens_details is None:
-            cached_prompt_tokens = 0
-        else:
-            cached_prompt_tokens = prompt_tokens_details.cached_tokens
-        sampled_tokens = resp.usage.completion_tokens
-
         message = Message(
             content=choice.message.content or "",
-            role=MessageRole(choice.message.role),
+            role=self._read_role(choice.message.role),
         )
         res_cls = LLMResponse
         if choice.finish_reason == "length" and choice.message.tool_calls:
@@ -537,15 +552,7 @@ class OpenAI(LLMProvider):
                 )
 
         return res_cls(
-            message=message,
-            prompt_tokens=prompt_tokens,
-            sampled_tokens=sampled_tokens,
-            cost_in_cents=self.__class__._estimate_cost_in_cents(
-                model=resp.model,
-                prompt_tokens=prompt_tokens,
-                cached_prompt_tokens=cached_prompt_tokens,
-                sampled_tokens=sampled_tokens,
-            ),
+            message=message, **self._read_usage(resp.usage, resp.model)
         )
 
     def validate_api_params(self, params):
@@ -667,7 +674,7 @@ class StreamedOpenAIResponse(LLMResponse):
         # received so far
         self._tool_calls: List[List[Any]] = []
 
-        m = Message(content="", role="")
+        m = Message(content="", role=MessageRole.ASSISTANT)
         super().__init__(m)
 
     def __iter__(self):
@@ -686,33 +693,16 @@ class StreamedOpenAIResponse(LLMResponse):
             raise CompletionError(str(e)) from e
         if chunk is None:
             return ""
-        if chunk.usage:
-            prompt_tokens = chunk.usage.prompt_tokens
-            prompt_tokens_details = getattr(
-                chunk.usage, "prompt_tokens_details", None
-            )
-            if prompt_tokens_details is None:
-                cached_prompt_tokens = 0
-            else:
-                cached_prompt_tokens = prompt_tokens_details.cached_tokens
-            sampled_tokens = chunk.usage.completion_tokens
-            self.prompt_tokens = prompt_tokens
-            self.sampled_tokens = sampled_tokens
-            self.cost_in_cents = (
-                self._provider.__class__._estimate_cost_in_cents(
-                    model=chunk.model,
-                    prompt_tokens=prompt_tokens,
-                    cached_prompt_tokens=cached_prompt_tokens,
-                    sampled_tokens=sampled_tokens,
-                )
-            )
+        usage = self._provider._read_usage(chunk.usage, chunk.model)
+        for attr, val in usage.items():
+            setattr(self, attr, val)
         if chunk.choices is None or len(chunk.choices) != 1:
             return ""
         delta = chunk.choices[0].delta
         if delta is None:
             return ""
-        if delta.role and delta.role != self.message.role:
-            self.message.role += delta.role
+        if delta.role:
+            self.message.role = self._provider._read_role(delta.role)
         for call in delta.tool_calls or ():
             if call.function and call.function.name:
                 # The first chunk of each tool call names its function.

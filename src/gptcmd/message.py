@@ -11,13 +11,13 @@ import base64
 import binascii
 import copy
 import dataclasses
+import http.client
 import json
 import mimetypes
 import re
 import sys
 import urllib.parse
 import urllib.request
-from urllib.error import URLError, HTTPError
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from enum import auto
@@ -210,7 +210,7 @@ class FileAttachment(MessageAttachment):
             try:
                 with urllib.request.urlopen(self.url, timeout=20) as resp:
                     raw = resp.read()
-            except (URLError, HTTPError) as exc:
+            except (OSError, http.client.HTTPException) as exc:
                 raise ValueError(
                     f"Unable to fetch data from {self.url}"
                 ) from exc
