@@ -2318,15 +2318,16 @@ def _run(shell_cls) -> bool:
 
 
 def main() -> bool:
-    """
-    Setuptools requires a callable entry point to build an installable script
-    """
+    "Run Gptcmd, returning whether it succeeded"
     return _run(Gptcmd)
 
 
+def _main() -> int:
+    """
+    Setuptools requires a callable entry point to build an installable script
+    """
+    return 0 if main() else 1
+
+
 if __name__ == "__main__":
-    success = main()
-    if success:
-        sys.exit(0)
-    else:
-        sys.exit(1)
+    sys.exit(_main())

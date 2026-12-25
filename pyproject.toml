@@ -31,7 +31,7 @@ dynamic = ["version"]
 "Bug Tracker" = "https://github.com/codeofdusk/gptcmd/issues"
 
 [project.scripts]
-gptcmd = "gptcmd.cli:main"
+gptcmd = "gptcmd.cli:_main"
 
 [tool.setuptools.package-data]
 "gptcmd" = ["config_sample.toml"]
