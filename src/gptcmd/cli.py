@@ -45,8 +45,6 @@ from typing import (
     Type,
 )
 
-from concurrent.futures.thread import _worker
-
 from . import __version__
 from .config import ConfigError, ConfigManager
 from .llm import (
@@ -125,7 +123,7 @@ class DaemonThreadPoolExecutor(concurrent.futures.ThreadPoolExecutor):
                 )
                 t = threading.Thread(
                     name=thread_name,
-                    target=_worker,
+                    target=concurrent.futures.thread._worker,
                     args=worker_args,
                 )
                 t.daemon = True

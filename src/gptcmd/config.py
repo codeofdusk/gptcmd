@@ -74,7 +74,10 @@ class Account:
         tools = conf.pop("tools", {})
         if not isinstance(tools, dict):
             raise ConfigError(f"Tools for account {self.name} must be a table")
-        res = self._provider_cls.from_config(conf)
+        try:
+            res = self._provider_cls.from_config(conf)
+        except Exception as e:
+            raise ConfigError(f"Can't configure account {self.name}: {e}") from e
         for name, settings in tools.items():
             if not isinstance(settings, dict):
                 settings = {"mode": settings}
@@ -112,7 +115,7 @@ class ConfigManager:
         conf = self._load_sample_config()
 
         my_major = int(conf.pop("schema_version").split(".")[0])
-        their_major = int(config["schema_version"].split(".")[0])
+        their_major = int(str(config["schema_version"]).split(".")[0])
         if their_major > my_major:
             raise ConfigError(
                 "This configuration is too new for the current version "
@@ -143,7 +146,11 @@ class ConfigManager:
         if initial_providers:
             res.update(initial_providers)
         for ep in cls._iter_provider_entry_points():
-            provider_cls = ep.load()
+            try:
+                provider_cls = ep.load()
+            except Exception as e:
+                warnings.warn(f"Ignoring provider {ep.name}: {e}")
+                continue
             if ep.name in res:
 
                 def fully_qualified_name(cls):
@@ -178,7 +185,7 @@ class ConfigManager:
         try:
             with open(config_path, "rb") as fin:
                 return cls(tomllib.load(fin))
-        except (OSError, tomllib.TOMLDecodeError) as e:
+        except (OSError, ValueError) as e:
             raise ConfigError(str(e)) from e
 
     def _configure_accounts(

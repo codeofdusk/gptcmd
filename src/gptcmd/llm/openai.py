@@ -605,8 +605,9 @@ class OpenAI(LLMProvider):
             "gpt-4",
             "gpt-3.5-turbo",
         )
+        valid_models = self.valid_models or ()
         res = next(
-            (model for model in BEST_MODELS if model in self.valid_models),
+            (model for model in BEST_MODELS if model in valid_models),
             None,
         )
         if res is None:
