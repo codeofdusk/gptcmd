@@ -169,7 +169,7 @@ class _CompletionPump:
         self._tools = tools
         # Chunks of the response to print, and tool confirmations, each
         # with a future for the user's answer
-        self._events = queue.Queue()
+        self._events = queue.SimpleQueue()
         self._cancelled = False
         self.future: Optional[concurrent.futures.Future] = None
         self.response = None
@@ -286,7 +286,6 @@ class Gptcmd(cmd.Cmd):
         self._session_cost_incomplete = False
         self._future_executor = DaemonThreadPoolExecutor(max_workers=1)
         self._macro_runner = MacroRunner(self)
-        self._input = input
         self._check_for_updates()
         super().__init__(*args, **kwargs)
 
@@ -376,12 +375,12 @@ class Gptcmd(cmd.Cmd):
         return py_start, py_end
 
     @staticmethod
-    def _confirm(prompt: str, _input: Optional[Callable] = None) -> bool:
+    def _confirm(prompt: str) -> bool:
         POSITIVE_STRINGS = ("y", "yes")
         NEGATIVE_STRINGS = ("n", "no")
         yn = None
         while yn not in (*POSITIVE_STRINGS, *NEGATIVE_STRINGS):
-            yn = (_input or input)(f"{prompt} (y/n)")
+            yn = input(f"{prompt} (y/n)")
         return yn in POSITIVE_STRINGS
 
     def _confirm_tool(self, confirmation: ToolConfirmation) -> bool:
@@ -389,8 +388,7 @@ class Gptcmd(cmd.Cmd):
         # pprint lays a namespace out as a call, wrapping a long one
         call = type(f"Run {confirmation.tool.name}", (SimpleNamespace,), {})
         return self.__class__._confirm(
-            f"{pformat(call(**confirmation.arguments), sort_dicts=False)}?",
-            self._input,
+            f"{pformat(call(**confirmation.arguments), sort_dicts=False)}?"
         )
 
     @staticmethod
@@ -598,13 +596,14 @@ class Gptcmd(cmd.Cmd):
                 return self._run_macro(name, args)
         return super().default(line)
 
-    def cmdloop(self, *args, **kwargs):
-        old_input = cmd.__builtins__["input"]
-        cmd.__builtins__["input"] = input_with_handling(old_input)
-        try:
-            super().cmdloop(*args, **kwargs)
-        finally:
-            cmd.__builtins__["input"] = old_input
+    def cmdloop(self, intro: Optional[str] = None):
+        "Run commands until one exits. Ctrl+c returns to the prompt."
+        while True:
+            try:
+                return super().cmdloop(intro)
+            except KeyboardInterrupt:
+                print()
+                intro = ""
 
     def do_thread(self, arg, _print_on_success=True):
         """
