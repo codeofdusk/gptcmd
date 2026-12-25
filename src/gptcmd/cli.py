@@ -12,7 +12,6 @@ import atexit
 import cmd
 import concurrent.futures
 import copy
-import dataclasses
 import datetime
 import difflib
 import inspect
@@ -1086,7 +1085,7 @@ class Gptcmd(cmd.Cmd):
             )
         else:
             for msg in s:
-                thread.append(dataclasses.replace(msg))
+                thread.append(copy.deepcopy(msg))
         print("Copied")
 
     def do_retry(self, arg):
@@ -1682,6 +1681,7 @@ class Gptcmd(cmd.Cmd):
         try:
             msg = self._current_thread[idx]
             msg.attachments.append(a)
+            self._current_thread.dirty = True
             if success_callback:
                 success_callback(msg)
             print(
@@ -1818,6 +1818,7 @@ class Gptcmd(cmd.Cmd):
             new = self._edit_interactively(msg.content)
             if new:
                 msg.content = new
+                self._current_thread.dirty = True
                 print("Edited")
             else:
                 print("Cancelled")

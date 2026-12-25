@@ -9,6 +9,7 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import base64
 import binascii
+import copy
 import dataclasses
 import json
 import mimetypes
@@ -463,12 +464,12 @@ class MessageThread(Sequence):
         """
         self.name: str = name
         self._messages: List[Message] = (
-            [dataclasses.replace(m) for m in messages]
+            [copy.deepcopy(m) for m in messages]
             if messages is not None
             else []
         )
-        self.names: Dict[MessageRole, str] = names if names is not None else {}
-        self.dirty: bool = False
+        self.names: Dict[MessageRole, str] = dict(names or {})
+        self.dirty: bool = bool(self._messages)
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any], name: str):
@@ -481,6 +482,7 @@ class MessageThread(Sequence):
         if names:
             names = {MessageRole(k): v for k, v in names.items()}
         res = cls(name=name, messages=messages, names=names)
+        res.dirty = False
         return res
 
     def __repr__(self) -> str:
@@ -516,7 +518,8 @@ class MessageThread(Sequence):
         "Adds a new message to the end of this thread"
         if not isinstance(message, Message):
             raise TypeError("append requires a Message object")
-        message.name = self.names.get(message.role)
+        if message.name is None:
+            message.name = self.names.get(message.role)
         self._messages.append(message)
         self.dirty = True
 
