@@ -404,6 +404,7 @@ class Gptcmd(cmd.Cmd):
         "Lex a string into a list of shell-like arguments"
         lexer = shlex.shlex(line, posix=True)
         lexer.escape = ""
+        lexer.commenters = ""
         lexer.whitespace_split = True
         return list(lexer)
 
@@ -1443,7 +1444,11 @@ class Gptcmd(cmd.Cmd):
         Save all named threads to the specified json file. With no argument,
         save to the most recently loaded/saved JSON file in this session.
         """
-        args = self.__class__._lex_args(arg)
+        try:
+            args = self.__class__._lex_args(arg)
+        except ValueError as e:
+            print(e)
+            return
         if len(args) > 1:
             print("Usage: save [path]")
             return
@@ -1533,23 +1538,23 @@ class Gptcmd(cmd.Cmd):
         ) as e:
             print(f"Cannot load: {str(e)}")
             return
-        if "_meta" not in d:
-            print("Cannot load: malformed or very old file!")
-            return
         my_major = int(__version__.split(".")[0])
-        their_major = int(d["_meta"]["version"].split(".")[0])
-        if my_major < their_major:
-            print(
-                "Cannot load: this file requires Gptcmd version"
-                f" {their_major}.0.0 or later!"
-            )
-            return
-        self._threads.update(
-            {
+        try:
+            their_major = int(d["_meta"]["version"].split(".")[0])
+            if my_major < their_major:
+                print(
+                    "Cannot load: this file requires Gptcmd version"
+                    f" {their_major}.0.0 or later!"
+                )
+                return
+            threads = {
                 k: self.thread_cls.from_dict(v, name=k)
                 for k, v in d["threads"].items()
             }
-        )
+        except (AttributeError, KeyError, TypeError, ValueError) as e:
+            print(f"Cannot load: malformed or very old file! ({e!r})")
+            return
+        self._threads.update(threads)
         if self._current_thread != self._detached:
             # If a thread is loaded with the same name as the current thread,
             # the current thread might become unreachable.
@@ -1557,9 +1562,9 @@ class Gptcmd(cmd.Cmd):
             self._current_thread = self._threads.get(
                 self._current_thread.name, self._detached
             )
-        self.last_path = arg
+        self.last_path = path
         if _print_on_success:
-            print(f"{arg} loaded")
+            print(f"{path} loaded")
 
     def do_read(self, arg):
         """
@@ -1601,6 +1606,9 @@ class Gptcmd(cmd.Cmd):
             return
         if len(args) != 1:
             print("Usage: write <path>")
+            return
+        if not self._current_thread:
+            print("No messages")
             return
         path = args[0]
         try:
@@ -2280,7 +2288,7 @@ def _run(shell_cls) -> bool:
         print(f"Couldn't read config: {e}")
         return False
     if args.path:
-        shell.do_load(args.path, _print_on_success=False)
+        shell.do_load(shlex.quote(args.path), _print_on_success=False)
     if args.thread:
         shell.do_thread(args.thread, _print_on_success=False)
     if args.account:
