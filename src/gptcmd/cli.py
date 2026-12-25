@@ -11,6 +11,7 @@ import argparse
 import atexit
 import cmd
 import concurrent.futures
+import contextlib
 import copy
 import datetime
 import difflib
@@ -1788,7 +1789,8 @@ class Gptcmd(cmd.Cmd):
             print(f"Editor {editor_cmd} could not be found")
             return None
         except (
-            UnicodeDecodeError,
+            OSError,
+            ValueError,
             subprocess.CalledProcessError,
             ConfigError,
         ) as e:
@@ -1798,7 +1800,8 @@ class Gptcmd(cmd.Cmd):
             return None
         finally:
             # Clean up the temporary file
-            os.unlink(tempname)
+            with contextlib.suppress(OSError):
+                os.unlink(tempname)
 
     def do_edit(self, arg):
         """
@@ -1819,6 +1822,8 @@ class Gptcmd(cmd.Cmd):
                 "command edits that message."
             )
             return
+        if idx is None:
+            idx = -1
         try:
             msg = self._current_thread.messages[idx]
             new = self._edit_interactively(msg.content)

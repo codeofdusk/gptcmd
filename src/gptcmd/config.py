@@ -226,7 +226,8 @@ class ConfigManager:
         editor = (
             self.conf.get("editor") or self.__class__._get_default_editor()
         )
-        return shlex.split(editor, posix=posix)
+        args = shlex.split(editor, posix=posix)
+        return args if posix else [a.strip('"') for a in args]
 
     @cached_property
     def macros(self) -> Dict[str, str]:
