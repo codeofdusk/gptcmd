@@ -324,7 +324,7 @@ And override `unset_api_param`:
     def unset_api_param(self, key: Optional[str] = None) -> None:
         super().unset_api_param(key)
         if key in self.__class__.DEFAULT_API_PARAMS:
-            self.set_api_param(key, self.__class__.DEFAULT_API_PARAMS[param])
+            self.set_api_param(key, self.__class__.DEFAULT_API_PARAMS[key])
         elif key is None:  # Unset all parameters
             self.update_api_params(self.__class__.DEFAULT_API_PARAMS)
 ```
