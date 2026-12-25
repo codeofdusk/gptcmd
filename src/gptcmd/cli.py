@@ -1486,7 +1486,8 @@ class Gptcmd(cmd.Cmd):
             res["_meta"] = extra_metadata.copy()
         res["_meta"]["version"] = __version__
         res["threads"] = {k: v.to_dict() for k, v in self._threads.items()}
-        data = json.dumps(res, indent=2)
+        # In a crash dump, describe values that JSON can't hold
+        data = json.dumps(res, indent=2, default=None if overwrite else repr)
         mode = "w" if overwrite else "x"
         stem, extension = os.path.splitext(path)
         i = 2
@@ -2044,11 +2045,12 @@ def _write_crash_dump(shell: Gptcmd, exc: BaseException) -> Optional[str]:
             shell._detached.dirty = False
             shell._threads[detached_key] = shell._detached
             detached_added = True
-        path = shell._save_threads(
-            filename,
-            {"crash_traceback": tb_text},
-            overwrite=False,
-        )
+        meta = {"crash_traceback": tb_text}
+        try:
+            path = shell._save_threads(filename, meta, overwrite=False)
+        except OSError:
+            filename = os.path.join(tempfile.gettempdir(), filename)
+            path = shell._save_threads(filename, meta, overwrite=False)
         return os.path.abspath(path)
     except Exception as e:
         print(f"Failed to write crash dump: {e}", file=sys.stderr)
