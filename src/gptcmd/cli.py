@@ -583,6 +583,13 @@ class Gptcmd(cmd.Cmd):
         "Disable Python cmd's repeat last command behaviour."
         pass
 
+    def parseline(self, line: str):
+        "Recognize macros, whose names may contain punctuation."
+        name, _, arg = line.strip().partition(" ")
+        if name in self.config.macros:
+            return name, arg.strip(), line
+        return super().parseline(line)
+
     def default(self, line: str) -> bool:
         name, arg, _ = self.parseline(line)
         if name and name in self.config.macros:
@@ -597,6 +604,14 @@ class Gptcmd(cmd.Cmd):
                     return False
                 return self._run_macro(name, args)
         return super().default(line)
+
+    def preloop(self):
+        "Let Tab complete names that contain punctuation."
+        try:
+            import readline
+        except ImportError:
+            return
+        readline.set_completer_delims(" \t\n")
 
     def cmdloop(self, intro: Optional[str] = None):
         "Run commands until one exits. Ctrl+c returns to the prompt."

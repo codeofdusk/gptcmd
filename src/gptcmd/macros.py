@@ -8,6 +8,7 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import collections
 from contextlib import contextmanager
+import re
 import shlex
 from string import Formatter
 from typing import (
@@ -42,7 +43,10 @@ class _MacroFormatter(Formatter):
         kwargs: Mapping[str, Any],
     ) -> Any:
         if key == "*":
-            return shlex.join(args)
+            return " ".join(
+                a if re.fullmatch(r"[^\s'\"]+", a) else shlex.quote(a)
+                for a in args
+            )
         elif isinstance(key, str) and key.isdecimal():
             key = int(key)
         if isinstance(key, int):
