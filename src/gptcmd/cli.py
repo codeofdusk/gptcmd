@@ -225,7 +225,7 @@ class _CompletionPump:
             except queue.Empty:
                 continue
             if not isinstance(event, tuple):
-                print(event, end="")
+                print(event, end="", flush=True)
                 self.printed = self.printed or bool(event)
                 continue
             if self.printed:
@@ -238,7 +238,7 @@ class _CompletionPump:
         self.future.result()
         if not self._tools:
             for chunk in self.response:
-                print(chunk, end="")
+                print(chunk, end="", flush=True)
                 self.printed = self.printed or bool(chunk)
 
     def cancel(self, timeout: float = 1.0) -> bool:
