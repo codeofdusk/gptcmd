@@ -324,7 +324,7 @@ class Gptcmd(cmd.Cmd):
         if short == PLACEHOLDER:
             short = msg.content[:avail] + PLACEHOLDER
 
-        return tpl.format(msg=repr(short))
+        return tpl.replace("{msg}", repr(short))
 
     @staticmethod
     def _user_range_to_python_range(
@@ -370,6 +370,7 @@ class Gptcmd(cmd.Cmd):
             strict_range
             and py_start is not None
             and py_end is not None
+            and (py_start < 0) == (py_end < 0)
             and py_start >= py_end
         ):
             raise ValueError("Range end is beyond its start")
@@ -1184,7 +1185,7 @@ class Gptcmd(cmd.Cmd):
             for k, v in self._account.provider.api_params.items():
                 print(f"{k}: {repr(v)}")
         else:
-            t = arg.split()
+            t = arg.split(maxsplit=1)
             key = t[0]
             try:
                 val = literal_eval(" ".join(t[1:]))
@@ -1340,6 +1341,7 @@ class Gptcmd(cmd.Cmd):
         if not arg:
             self._current_thread.names = {}
             print("Unset all names")
+            return
         name = self._current_thread.names.get(arg)
         if name is None:
             print(f"{arg} not set")
@@ -1884,11 +1886,12 @@ class Gptcmd(cmd.Cmd):
             # bare `meta` / `unmeta` operate on last message
             return (self._current_thread[-1], None, None)
 
-        tokens = arg.split()
+        tokens = arg.split(maxsplit=1)
 
         idx_token = None
         if tokens and (tokens[0] == "." or tokens[0].lstrip("-").isdigit()):
             idx_token = tokens.pop(0)
+            tokens = " ".join(tokens).split(maxsplit=1)
 
         if idx_token is None:
             idx = -1
@@ -1944,12 +1947,9 @@ class Gptcmd(cmd.Cmd):
         msg.metadata[key] = validated_val
         self._current_thread.dirty = True
 
-        printable_val = (
-            repr(validated_val).replace("{", "{{").replace("}", "}}")
-        )
         print(
             self.__class__._fragment(
-                f"{key} set to {printable_val} on {{msg}}", msg
+                f"{key} set to {validated_val!r} on {{msg}}", msg
             )
         )
 
